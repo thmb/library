@@ -24,43 +24,50 @@ apt_install() {
   sudo apt-get install -y "${missing[@]}"
 }
 
-# Replace the file at $path with content from a quoted heredoc. Safe for the
-# backslash- and dollar-heavy content below. Any symlink on the path -- the
-# file itself or an ancestor directory left by the old stow layout -- is
-# replaced with a real file/directory, so nothing is written into a checkout.
+# Replace the file at $path with content from a quoted heredoc.
 write_file() {
-  local path="$1" t; shift
-  # The caller tilde-expands "~" already, so $1 is absolute.
-  [ -L "$path" ] && rm -f "$path"
-  t="$(dirname "$path")"
-  while [ "$t" != "$HOME" ] && [ "$t" != "/" ]; do
-    [ -L "$t" ] && rm -f "$t"
-    t="$(dirname "$t")"
-  done
-  mkdir -p "$(dirname "$path")"
-  cat > "$path"
+  mkdir -p "$(dirname "$1")"
+  cat >"$1"
+}
+
+# Back up an existing file before overwriting it (undo as a timestamped copy).
+backup_file() {
+  [ -f "$1" ] || return 0
+  cp "$1" "$1.bak.$(date +%Y-%m-%d-%H-%M-%S)"
 }
 
 # Clone the first time, fast-forward on re-runs (keeps non-apt tools updated).
-clone_or_update() {
-  local dir="$1" url="$2"
+# A third argument pins a commit: fetch it when missing, then check it out.
+install_or_update() {
+  local dir="$1" url="$2" rev="${3:-}"
   if [ -d "$dir/.git" ]; then
     log "updating $(basename "$dir")"
-    git -C "$dir" pull --ff-only
+    if [ -z "$rev" ]; then
+      git -C "$dir" pull --ff-only
+      return
+    fi
+    git -C "$dir" cat-file -e "$rev^{commit}" 2>/dev/null ||
+      git -C "$dir" fetch --quiet origin
+    git -C "$dir" checkout --quiet "$rev"
   else
-    log "cloning $(basename "$dir")"
+    log "installing $(basename "$dir")"
     mkdir -p "$(dirname "$dir")"
-    git clone --depth 1 "$url" "$dir"
+    if [ -z "$rev" ]; then
+      git clone --depth 1 "$url" "$dir"
+    else
+      git clone --quiet "$url" "$dir"
+      git -C "$dir" checkout --quiet "$rev"
+    fi
   fi
 }
 
 apt_install tmux
 
-# --- plugins (non-apt): TPM + tmux-resurrect ------------------------------
-clone_or_update "$HOME/.tmux/plugins/tpm" https://github.com/tmux-plugins/tpm
-clone_or_update "$HOME/.tmux/plugins/tmux-resurrect" https://github.com/tmux-plugins/tmux-resurrect
+# --- plugin (non-apt): tmux-resurrect --------------------------------------
+install_or_update "$HOME/.tmux/plugins/tmux-resurrect" https://github.com/tmux-plugins/tmux-resurrect
 
 # --- configuration (written in place each run) -----------------------------
+backup_file ~/.tmux.conf
 write_file ~/.tmux.conf <<'EOF'
 # ~/.tmux.conf - deliberately small.
 
@@ -75,6 +82,7 @@ bind C-Space send-prefix          # prefix twice to send a literal C-Space
 set -g default-terminal "tmux-256color"
 set -ga terminal-overrides ",*256col*:Tc,xterm-256color:Tc"
 set -g escape-time 10             # don't mistake <Esc> for a meta sequence
+set -g xterm-keys on              # pass <A-Up>/<A-Down> etc. through to nvim
 set -g focus-events on            # required for nvim's autoread/autosave
 set -g history-limit 50000
 set -g display-time 2000
@@ -169,13 +177,10 @@ set -g bell-action none
 setw -g window-status-bell-style 'fg=colour214,bold'
 
 # --- session persistence (tmux-resurrect) ------------------------------------
-# Save with prefix+C-s, restore with prefix+C-r. TPM installs the plugins
-# (tmux.sh installs them); a systemd user unit restores at
-# login and saves at logout -- see tools/tmux/.config/systemd/user/.
-set -g @plugin 'tmux-plugins/tpm'
-set -g @plugin 'tmux-plugins/tmux-resurrect'
+# Save with prefix+C-s, restore with prefix+C-r; tmux.sh installs the plugin.
+# A systemd user unit restores at login and saves at logout (written below).
 set -g @resurrect-capture-pane-contents 'on'   # keep pane scrollback (opencode transcripts)
-run '~/.tmux/plugins/tpm/tpm'
+run '~/.tmux/plugins/tmux-resurrect/resurrect.tmux'
 EOF
 
 write_file ~/.config/systemd/user/tmux-persist.service <<'EOF'

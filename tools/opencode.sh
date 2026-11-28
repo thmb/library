@@ -10,7 +10,6 @@
 set -euo pipefail
 
 log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
-warn() { printf '\033[1;33m!!\033[0m %s\n' "$*"; }
 
 # Install only the apt packages that are missing (one sudo round when needed).
 apt_install() {
@@ -24,23 +23,11 @@ apt_install() {
   sudo apt-get install -y "${missing[@]}"
 }
 
-# Replace the file at $path with content from a quoted heredoc. Safe for the
-# backslash- and dollar-heavy content below. Any symlink on the path -- the
-# file itself or an ancestor directory left by the old stow layout -- is
-# replaced with a real file/directory, so nothing is written into a checkout.
+# Replace the file at $path with content from a quoted heredoc.
 write_file() {
-  local path="$1" t; shift
-  # The caller tilde-expands "~" already, so $1 is absolute.
-  [ -L "$path" ] && rm -f "$path"
-  t="$(dirname "$path")"
-  while [ "$t" != "$HOME" ] && [ "$t" != "/" ]; do
-    [ -L "$t" ] && rm -f "$t"
-    t="$(dirname "$t")"
-  done
-  mkdir -p "$(dirname "$path")"
-  cat > "$path"
+  mkdir -p "$(dirname "$1")"
+  cat >"$1"
 }
-
 
 # Pin a release (e.g. 2.2.5) or leave this at "latest" to track upstream.
 VERSION=latest

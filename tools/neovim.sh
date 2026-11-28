@@ -10,7 +10,6 @@
 set -euo pipefail
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
-warn() { printf '\033[1;33m!!\033[0m %s\n' "$*"; }
 
 # Install only the apt packages that are missing (one sudo round when needed).
 apt_install() {
@@ -24,21 +23,41 @@ apt_install() {
   sudo apt-get install -y "${missing[@]}"
 }
 
-# Replace the file at $path with content from a quoted heredoc. Any symlink on
-# the path (left by the old stow layout) becomes a real file, so nothing is
-# ever written into a checkout.
+# Replace the file at $path with content from a quoted heredoc.
 write_file() {
-  local path="$1" t
-  shift
-  # The caller tilde-expands "~" already, so $1 is absolute.
-  [ -L "$path" ] && rm -f "$path"
-  t="$(dirname "$path")"
-  while [ "$t" != "$HOME" ] && [ "$t" != "/" ]; do
-    [ -L "$t" ] && rm -f "$t"
-    t="$(dirname "$t")"
-  done
-  mkdir -p "$(dirname "$path")"
-  cat >"$path"
+  mkdir -p "$(dirname "$1")"
+  cat >"$1"
+}
+
+# Back up an existing file before overwriting it (undo as a timestamped copy).
+backup_file() {
+  [ -f "$1" ] || return 0
+  cp "$1" "$1.bak.$(date +%Y-%m-%d-%H-%M-%S)"
+}
+
+# Clone the first time, fast-forward on re-runs (keeps non-apt tools updated).
+# A third argument pins a commit: fetch it when missing, then check it out.
+install_or_update() {
+  local dir="$1" url="$2" rev="${3:-}"
+  if [ -d "$dir/.git" ]; then
+    log "updating $(basename "$dir")"
+    if [ -z "$rev" ]; then
+      git -C "$dir" pull --ff-only
+      return
+    fi
+    git -C "$dir" cat-file -e "$rev^{commit}" 2>/dev/null ||
+      git -C "$dir" fetch --quiet origin
+    git -C "$dir" checkout --quiet "$rev"
+  else
+    log "installing $(basename "$dir")"
+    mkdir -p "$(dirname "$dir")"
+    if [ -z "$rev" ]; then
+      git clone --depth 1 "$url" "$dir"
+    else
+      git clone --quiet "$url" "$dir"
+      git -C "$dir" checkout --quiet "$rev"
+    fi
+  fi
 }
 
 # Pin the release; bump and re-run to upgrade. Not from apt: Debian ships
@@ -48,15 +67,6 @@ VERSION=0.12.6
 # wl-clipboard is only for Neovim's "+ paste reads; yanks go out over OSC 52.
 apt_install make gcc clangd clang-format shellcheck yamllint python3-venv \
   fzf fd-find ripgrep wl-clipboard
-
-# Replace Debian's older Neovim; mark xclip manual first so a later
-# `apt autoremove` doesn't sweep it.
-if dpkg -s neovim >/dev/null 2>&1; then
-  log "removing apt neovim (replaced by the pinned tarball)"
-  sudo apt-mark manual xclip >/dev/null 2>&1 || true
-  sudo apt-get remove -y neovim neovim-runtime
-  warn "avoid 'apt autoremove' right now; it would sweep still-wanted libs"
-fi
 
 # --- install (non-apt): Neovim tarball -------------------------------------
 target="$HOME/.local/opt/nvim-$VERSION"
@@ -97,24 +107,13 @@ ln -sfn "$ts_target/tree-sitter" "$HOME/.local/bin/tree-sitter"
 # --- install (non-apt): jsonc grammar (pinned local checkout) --------------
 # tree-sitter-jsonc is GitLab-only and its tarball endpoint returns non-gzip
 # data, breaking nvim-treesitter's curl-based installer. Keep a pinned local
-# checkout; its registration lives in plugins/editor.lua.
+# checkout; its registration lives in init.lua.
 JSONC_REV=f7890ba894d885d1b2b721cfae759b07d53c8886
-jsonc_dir="$HOME/.local/opt/grammars/tree-sitter-jsonc"
-if [ -d "$jsonc_dir/.git" ] && git -C "$jsonc_dir" cat-file -e "$JSONC_REV^{commit}" 2>/dev/null; then
-  log "jsonc grammar: pinned revision present"
-  git -C "$jsonc_dir" checkout --quiet "$JSONC_REV"
-elif [ -d "$jsonc_dir/.git" ]; then
-  log "jsonc grammar: fetching pinned revision"
-  git -C "$jsonc_dir" fetch --quiet origin
-  git -C "$jsonc_dir" checkout --quiet "$JSONC_REV"
-else
-  log "cloning tree-sitter-jsonc ($JSONC_REV)"
-  mkdir -p "$(dirname "$jsonc_dir")"
-  git clone --quiet https://gitlab.com/WhyNotHugo/tree-sitter-jsonc.git "$jsonc_dir"
-  git -C "$jsonc_dir" checkout --quiet "$JSONC_REV"
-fi
+install_or_update "$HOME/.local/opt/grammars/tree-sitter-jsonc" \
+  https://gitlab.com/WhyNotHugo/tree-sitter-jsonc.git "$JSONC_REV"
 
 # --- configuration (written in place each run) -----------------------------
+backup_file ~/.config/nvim/init.lua
 write_file ~/.config/nvim/init.lua <<'EOF'
 -- ~/.config/nvim/init.lua -- managed by tools/neovim.sh. Needs Neovim 0.12+.
 
@@ -123,13 +122,11 @@ if vim.fn.has('nvim-0.12') == 0 then
   return
 end
 
-require('config.options')
-require('config.plugins')  -- vim.pack manifest + lua/plugins/* configuration
-require('config.keymaps')
-require('config.autocmds')
-EOF
-write_file ~/.config/nvim/lua/config/options.lua <<'EOF'
--- options.lua
+-- Config ---------------------------------------------------------------------
+
+local map = vim.keymap.set
+
+-- Options ---------------------------------------------------------------------
 
 vim.g.mapleader = " "
 vim.g.maplocalleader = "\\"
@@ -257,7 +254,6 @@ vim.g.clipboard = {
 }
 
 o.mouse = "a"
-o.mousemoveevent = true
 
 -- Fold with treesitter, but start fully open.
 o.foldmethod = "expr"
@@ -289,73 +285,8 @@ vim.diagnostic.config({
 	},
 	float = { border = "rounded", source = true },
 })
-EOF
-write_file ~/.config/nvim/lua/config/plugins.lua <<'EOF'
--- config/plugins.lua -- vim.pack, Neovim 0.12's built-in plugin manager.
--- Deliberately eager: everything loads at startup. Pins are the commit hashes
--- below. To upgrade: bump a hash, re-run tools/neovim.sh, restart, then
--- :packupdate and confirm. Nvim owns nvim-pack-lock.json; never hand-edit it.
 
--- Barbar's plugin/ file self-calls setup() at load; disable that (the real
--- setup lives in plugins/ui.lua).
-vim.g.barbar_auto_setup = false
-
--- Run :TSUpdate after nvim-treesitter installs/updates. Registered before the
--- add() below because PackChanged fires during it (:h vim.pack-events).
-vim.api.nvim_create_autocmd('PackChanged', {
-  group = vim.api.nvim_create_augroup('thmb_pack_build', { clear = true }),
-  desc = 'Refresh treesitter parsers after install/update',
-  callback = function(ev)
-    if ev.data.spec.name == 'nvim-treesitter'
-      and (ev.data.kind == 'install' or ev.data.kind == 'update') then
-      pcall(vim.cmd.packadd, 'nvim-treesitter') -- make :TSUpdate exist
-      pcall(vim.cmd, 'TSUpdate')
-    end
-  end,
-})
-
--- Install anything missing at its pinned revision; load lua/ + plugin/
--- before the setup() calls below.
-vim.pack.add({
-  { src = 'https://github.com/folke/tokyonight.nvim', name = 'tokyonight.nvim', version = 'cdc07ac78467a233fd62c493de29a17e0cf2b2b6' },
-  { src = 'https://github.com/nvim-mini/mini.nvim', name = 'mini.nvim', version = '4d32e018f7cfcc0ba95357465516be615c542fef' },
-  { src = 'https://github.com/ibhagwan/fzf-lua', name = 'fzf-lua', version = 'ded1c96d3d9d74634287d722431c26690968a4bf' },
-  { src = 'https://github.com/nvim-treesitter/nvim-treesitter', name = 'nvim-treesitter', version = '60c0f468de3e636fa660a419d537e8033aca4e39' },
-  { src = 'https://github.com/nvim-neo-tree/neo-tree.nvim', name = 'neo-tree.nvim', version = '1a14083046d96e88e361d1da00761c40d45012f3' },
-  { src = 'https://github.com/MunifTanjim/nui.nvim', name = 'nui.nvim', version = '10fc361835c856ba4233ef5ea135b919bf3dce97' },
-  { src = 'https://github.com/nvim-lua/plenary.nvim', name = 'plenary.nvim', version = '74b06c6c75e4eeb3108ec01852001636d85a932b' },
-  { src = 'https://github.com/lewis6991/gitsigns.nvim', name = 'gitsigns.nvim', version = '7c33a797a5c0923e346cbedebe37bdea8f7ea160' },
-  { src = 'https://github.com/mason-org/mason.nvim', name = 'mason.nvim', version = '2a6940af80375532e5e9e7c1f2fc6319a1b7a69d' },
-  { src = 'https://github.com/WhoIsSethDaniel/mason-tool-installer.nvim', name = 'mason-tool-installer.nvim', version = '443f1ef8b5e6bf47045cb2217b6f748a223cf7dc' },
-  { src = 'https://github.com/neovim/nvim-lspconfig', name = 'nvim-lspconfig', version = '443d92c6bea761ab54cdde46fb197a2b4d614bdd' },
-  { src = 'https://github.com/stevearc/conform.nvim', name = 'conform.nvim', version = '016802de402556da54c36bd7359b441266b01cdd' },
-  { src = 'https://github.com/romgrk/barbar.nvim', name = 'barbar.nvim', version = '337ecfadb8bf005050990bf2f624dc4fc828dabd' },
-}, { load = true })
-
--- :Undotree ships as a bundled opt package; load it for the <leader>u map.
-vim.cmd.packadd('nvim.undotree')
-
--- :DiffTool ships as a bundled opt package; load it for side-by-side diffs.
-vim.cmd.packadd('nvim.difftool')
-
--- Disable unused runtime plugins.
-vim.g.loaded_gzip = 1
-vim.g.loaded_tarPlugin = 1
-vim.g.loaded_zipPlugin = 1
-vim.g.loaded_2html_plugin = 1
-vim.g.loaded_tutor = 1
-vim.g.loaded_netrwPlugin = 1
-
--- Order matters: colourscheme first, icons before their consumers, the
--- tabline last (it reads gitsigns state).
-for _, m in ipairs({ 'editor', 'git', 'lsp', 'ui' }) do
-  require('plugins.' .. m)
-end
-EOF
-write_file ~/.config/nvim/lua/config/keymaps.lua <<'EOF'
--- keymaps.lua -- global maps; plugin-specific ones live in plugins/*.lua.
-
-local map = vim.keymap.set
+-- Keymaps ---------------------------------------------------------------------
 
 -- Escape clears search highlight too.
 map('n', '<Esc>', '<cmd>nohlsearch<cr>', { desc = 'Clear search highlight' })
@@ -366,9 +297,15 @@ map('n', '<C-u>', '<C-u>zz')
 map('n', 'n', 'nzzzv')
 map('n', 'N', 'Nzzzv')
 
+-- Move single lines in normal mode.
+map('n', '<A-Down>', ':m .+1<cr>==', { desc = 'Move line down' })
+map('n', '<A-Up>', ':m .-2<cr>==', { desc = 'Move line up' })
+
 -- Move visual selections and keep indentation sane.
 map('v', 'J', ":m '>+1<cr>gv=gv", { desc = 'Move selection down' })
 map('v', 'K', ":m '<-2<cr>gv=gv", { desc = 'Move selection up' })
+map('v', '<A-Down>', ":m '>+1<cr>gv=gv", { desc = 'Move selection down' })
+map('v', '<A-Up>', ":m '<-2<cr>gv=gv", { desc = 'Move selection up' })
 map('v', '<', '<gv')
 map('v', '>', '>gv')
 
@@ -381,7 +318,7 @@ map('n', '<leader>Y', [["+Y]], { desc = 'Yank line to system clipboard' })
 map({ 'n', 'v' }, '<leader>p', [["+p]], { desc = 'Paste from system clipboard' })
 
 -- Buffers and windows. Buffer-tab maps ([b ]b <leader>bd ...) live in
--- plugins/ui.lua (they follow barbar's tab order).
+-- init.lua (they follow bufferline's tab order).
 map('n', '<leader>w', '<cmd>write<cr>', { desc = 'Write buffer' })
 map('n', '<leader>q', '<cmd>quit<cr>', { desc = 'Quit window' })
 
@@ -403,7 +340,7 @@ map('n', '[q', '<cmd>cprevious<cr>', { desc = 'Previous quickfix' })
 map('n', ']q', '<cmd>cnext<cr>', { desc = 'Next quickfix' })
 map('n', '<leader>xq', '<cmd>copen<cr>', { desc = 'Open quickfix' })
 
--- Undo tree (:Undotree is packadd'ed in plugins.lua).
+-- Undo tree (:Undotree is packadd'ed in init.lua).
 map('n', '<leader>u', '<cmd>Undotree<cr>', { desc = 'Undo tree (built-in)' })
 
 -- Terminal escape.
@@ -473,9 +410,8 @@ end
 map('n', '<leader>gg', function() float_term('lazygit', 'lazygit') end, { desc = 'Lazygit' })
 map('n', '<leader>ga', function() float_term('opencode', 'opencode') end, { desc = 'opencode' })
 map('n', '<leader>tt', function() float_term('shell', vim.o.shell) end, { desc = 'Floating shell' })
-EOF
-write_file ~/.config/nvim/lua/config/autocmds.lua <<'EOF'
--- autocmds.lua
+
+-- Autocmds -------------------------------------------------------------------
 
 local function augroup(name)
   return vim.api.nvim_create_augroup('thmb_' .. name, { clear = true })
@@ -534,7 +470,7 @@ vim.api.nvim_create_autocmd('FileType', {
   group = augroup('indent_two'),
   pattern = {
     'javascript', 'javascriptreact', 'typescript', 'typescriptreact', 'json',
-    'jsonc', 'yaml', 'html', 'css', 'scss', 'lua', 'terraform', 'hcl',
+    'jsonc', 'yaml', 'html', 'css', 'scss', 'terraform', 'hcl',
     'markdown', 'sh', 'bash',
   },
   callback = function()
@@ -554,24 +490,73 @@ vim.api.nvim_create_autocmd('FileType', {
 -- Don't autocomplete in prompts and pickers.
 vim.api.nvim_create_autocmd('FileType', {
   group = augroup('no_autocomplete'),
-  pattern = { 'neo-tree', 'gitcommit', 'markdown', 'text' },
+  pattern = { 'NvimTree', 'gitcommit', 'markdown', 'text' },
   callback = function() vim.bo.autocomplete = false end,
 })
-EOF
-write_file ~/.config/nvim/lua/plugins/editor.lua <<'EOF'
--- plugins/editor.lua - colourscheme, icons, picker, treesitter, files.
 
--- Colourscheme -------------------------------------------------------------
-require('tokyonight').setup({
-  style = 'night',
-  styles = { comments = { italic = true } },
+-- Plugins --------------------------------------------------------------------
+-- Manifest: vim.pack, Neovim 0.12's built-in plugin manager --------------------
+
+-- Run :TSUpdate after nvim-treesitter installs/updates. Registered before the
+-- add() below because PackChanged fires during it (:h vim.pack-events).
+vim.api.nvim_create_autocmd('PackChanged', {
+  group = vim.api.nvim_create_augroup('thmb_pack_build', { clear = true }),
+  desc = 'Refresh treesitter parsers after install/update',
+  callback = function(ev)
+    if ev.data.spec.name == 'nvim-treesitter'
+      and (ev.data.kind == 'install' or ev.data.kind == 'update') then
+      pcall(vim.cmd.packadd, 'nvim-treesitter') -- make :TSUpdate exist
+      pcall(vim.cmd, 'TSUpdate')
+    end
+  end,
 })
-vim.cmd.colorscheme('tokyonight-night')
 
--- mini.nvim: icons ---------------------------------------------------------
--- neo-tree, fzf-lua and barbar all consume the mocked nvim-web-devicons.
-require('mini.icons').setup()
-MiniIcons.mock_nvim_web_devicons()
+-- Install anything missing at its pinned revision; load lua/ + plugin/
+-- before the setup() calls below.
+vim.pack.add({
+  { src = 'https://github.com/nvim-tree/nvim-web-devicons', name = 'nvim-web-devicons', version = '0dc0cfb0c6858041174a53c7aa4adaf65e994b3c' },
+  { src = 'https://github.com/ibhagwan/fzf-lua', name = 'fzf-lua', version = 'ded1c96d3d9d74634287d722431c26690968a4bf' },
+  { src = 'https://github.com/nvim-treesitter/nvim-treesitter', name = 'nvim-treesitter', version = '60c0f468de3e636fa660a419d537e8033aca4e39' },
+  { src = 'https://github.com/nvim-tree/nvim-tree.lua', name = 'nvim-tree.lua', version = 'd0b8d652d3a776a29b09f9c14f87717e455c52f6' },
+  { src = 'https://github.com/lewis6991/gitsigns.nvim', name = 'gitsigns.nvim', version = '7c33a797a5c0923e346cbedebe37bdea8f7ea160' },
+  { src = 'https://github.com/mason-org/mason.nvim', name = 'mason.nvim', version = '2a6940af80375532e5e9e7c1f2fc6319a1b7a69d' },
+  { src = 'https://github.com/WhoIsSethDaniel/mason-tool-installer.nvim', name = 'mason-tool-installer.nvim', version = '443f1ef8b5e6bf47045cb2217b6f748a223cf7dc' },
+  { src = 'https://github.com/neovim/nvim-lspconfig', name = 'nvim-lspconfig', version = '443d92c6bea761ab54cdde46fb197a2b4d614bdd' },
+  { src = 'https://github.com/stevearc/conform.nvim', name = 'conform.nvim', version = '016802de402556da54c36bd7359b441266b01cdd' },
+  { src = 'https://github.com/akinsho/bufferline.nvim', name = 'bufferline.nvim', version = '655133c3b4c3e5e05ec549b9f8cc2894ac6f51b3' },
+}, { load = true })
+
+-- :Undotree ships as a bundled opt package; load it for the <leader>u map.
+vim.cmd.packadd('nvim.undotree')
+
+-- :DiffTool ships as a bundled opt package; load it for side-by-side diffs.
+vim.cmd.packadd('nvim.difftool')
+
+-- Disable unused runtime plugins.
+vim.g.loaded_gzip = 1
+vim.g.loaded_tarPlugin = 1
+vim.g.loaded_zipPlugin = 1
+vim.g.loaded_2html_plugin = 1
+vim.g.loaded_tutor = 1
+vim.g.loaded_netrw = 1
+vim.g.loaded_netrwPlugin = 1
+
+-- Plugin configuration --------------------------------------------------------
+-- Order matters: colourscheme first, icons before their consumers, tabline
+-- last so it derives its highlights from the active colourscheme.
+
+local map = vim.keymap.set
+
+-- Colourscheme: built-in Catppuccin (Mocha on dark) --------------------------
+vim.cmd.colorscheme('catppuccin')
+-- Catppuccin does not italicize comments.
+local comment = vim.api.nvim_get_hl(0, { name = 'Comment' })
+comment.italic = true
+vim.api.nvim_set_hl(0, 'Comment', comment)
+
+-- Icons: nvim-web-devicons ---------------------------------------------------
+-- nvim-tree, fzf-lua and bufferline all consume it.
+require('nvim-web-devicons').setup()
 
 -- Picker: fzf-lua, wrapping the same fzf binary as bash ----------------------
 local fzf = require('fzf-lua')
@@ -592,7 +577,6 @@ fzf.setup({
 -- Route vim.ui.select through fzf-lua.
 fzf.register_ui_select()
 
-local map = vim.keymap.set
 map('n', '<leader><space>', fzf.files, { desc = 'Find files' })
 map('n', '<leader>ff', fzf.files, { desc = 'Find files' })
 map('n', '<leader>/', fzf.live_grep_native, { desc = 'Live grep' })
@@ -605,7 +589,7 @@ map('n', '<leader>fl', fzf.blines, { desc = 'Lines in buffer' })
 map('n', '<leader>fd', fzf.diagnostics_document, { desc = 'Document diagnostics' })
 map('n', '<leader>fD', fzf.diagnostics_workspace, { desc = 'Workspace diagnostics' })
 map('n', '<leader>fR', fzf.resume, { desc = 'Resume last picker' })
--- Git pickers: why fzf-lua over mini.pick.
+-- Git pickers.
 map('n', '<leader>gs', fzf.git_status, { desc = 'Git status' })
 map('n', '<leader>gc', fzf.git_commits, { desc = 'Git commits (repo)' })
 map('n', '<leader>gC', fzf.git_bcommits, { desc = 'Git commits (buffer)' })
@@ -615,7 +599,7 @@ map('n', '<leader>gt', fzf.git_stash, { desc = 'Git stash' })
 -- Treesitter ----------------------------------------------------------------
 -- nvim-treesitter on its maintained main branch (master is frozen and its
 -- queries crash on 0.12). Highlight and folds are core; indent is opt-in.
--- Upgrades: bump the pin in config/plugins.lua, then :packupdate + :TSUpdate.
+-- Upgrades: bump the pin in init.lua, then :packupdate + :TSUpdate.
 require('nvim-treesitter').setup({
   install_dir = vim.fn.stdpath('data') .. '/site', -- parsers and queries; prepended to 'rtp'
 })
@@ -639,7 +623,7 @@ vim.api.nvim_create_autocmd('User', {
 require('nvim-treesitter').install({
   'bash', 'c', 'cpp', 'css', 'diff', 'dockerfile', 'git_config',
   'git_rebase', 'gitcommit', 'gitignore', 'go', 'hcl', 'html', 'javascript',
-  'json', 'jsonc', 'lua', 'luadoc', 'make', 'markdown', 'markdown_inline',
+  'json', 'jsonc', 'make', 'markdown', 'markdown_inline',
   'python', 'query', 'regex', 'sql', 'terraform', 'toml', 'tsx',
   'typescript', 'vim', 'vimdoc', 'yaml',
 })
@@ -655,84 +639,38 @@ vim.api.nvim_create_autocmd('FileType', {
   end,
 })
 
--- File explorer: neo-tree ---------------------------------------------------
-require('neo-tree').setup({
-  close_if_last_window = true,
-  filesystem = {
-    follow_current_file = { enabled = true },
-    use_libuv_file_watcher = true,
-    filtered_items = { hide_dotfiles = false, hide_gitignored = false },
-  },
-  window = { width = 35 },
+-- File explorer: nvim-tree ---------------------------------------------------
+-- Filesystem watchers are on by default; the tree follows the focused file.
+-- Git status lives in <leader>gs (fzf-lua), not the tree.
+require('nvim-tree').setup({
+  update_focused_file = { enable = true },
+  filters = { git_ignored = false },
+  view = { width = 35 },
 })
 
 -- Open the explorer at startup when no file was given.
 vim.api.nvim_create_autocmd('VimEnter', {
-  group = vim.api.nvim_create_augroup('thmb_neo_tree_startup', { clear = true }),
-  desc = 'Open neo-tree on startup when no file was given',
+  group = vim.api.nvim_create_augroup('thmb_nvim_tree_startup', { clear = true }),
+  desc = 'Open nvim-tree on startup when no file was given',
   callback = function()
     -- Piped input lands in a nameless buffer with content; skip that too.
     if vim.fn.argc() > 0 or vim.api.nvim_buf_get_lines(0, 0, 1, false)[1] ~= '' then
       return
     end
-    vim.cmd('Neotree show')
+    -- Open without stealing focus from the editor window.
+    require('nvim-tree.api').tree.open({ focus = false })
   end,
 })
 
-map('n', '<leader>n', '<cmd>Neotree toggle<cr>', { desc = 'File explorer (neo-tree)' })
-map('n', '<leader>nf', '<cmd>Neotree filesystem<cr>', { desc = 'File explorer (filesystem)' })
--- No <leader>nb: the barbar tabline, <leader>bp and <leader>b cover buffers.
-map('n', '<leader>ng', '<cmd>Neotree git_status<cr>', { desc = 'Git modified files' })
-map('n', '<leader>nr', '<cmd>Neotree reveal<cr>', { desc = 'Reveal current file' })
-EOF
-write_file ~/.config/nvim/lua/plugins/ui.lua <<'EOF'
--- plugins/ui.lua - tabline: two state layers per tab, so "what have I altered"
--- and "what needs saving" are answered at a glance:
---   + / ~ / -   git added / changed / deleted vs HEAD (via gitsigns)
---   ●           modified but not yet written
--- barbar over bufferline (no git layer) or mini.tabline (no state at all);
--- vim.g.barbar_auto_setup is set in config/plugins.lua.
+map('n', '<leader>n', '<cmd>NvimTreeToggle<cr>', { desc = 'File explorer (nvim-tree)' })
+map('n', '<leader>nf', '<cmd>NvimTreeFocus<cr>', { desc = 'File explorer (focus)' })
+-- No <leader>nb: the bufferline tabline, <leader>bp and <leader>b cover buffers.
+-- No <leader>ng: nvim-tree has no git-status source; <leader>gs covers it.
+map('n', '<leader>nr', '<cmd>NvimTreeFindFile<cr>', { desc = 'Reveal current file' })
 
-require('barbar').setup({
-  icons = {
-    gitsigns = {
-      added = { enabled = true, icon = '+' },
-      changed = { enabled = true, icon = '~' },
-      deleted = { enabled = true, icon = '-' },
-    },
-    button = '×',
-    modified = { button = '●' }, -- clicking it writes the buffer
-    -- Errors and warnings only; INFO/HINT in every tab is noise.
-    diagnostics = {
-      [vim.diagnostic.severity.ERROR] = { enabled = true, icon = 'E' },
-      [vim.diagnostic.severity.WARN] = { enabled = true, icon = 'W' },
-      [vim.diagnostic.severity.INFO] = { enabled = false },
-      [vim.diagnostic.severity.HINT] = { enabled = false },
-    },
-    separator = { left = '▎', right = '' },
-  },
-  -- neo-tree opens at startup (editor.lua); the tabline steps around it.
-  sidebar_filetypes = {
-    ['neo-tree'] = { text = 'Files', align = 'center' },
-  },
-})
-
-local map = vim.keymap.set
--- Movement follows the visual tab order, pinned buffers included.
-map('n', '[b', '<cmd>BufferPrevious<cr>', { desc = 'Previous buffer' })
-map('n', ']b', '<cmd>BufferNext<cr>', { desc = 'Next buffer' })
-map('n', '<leader>b<', '<cmd>BufferMovePrevious<cr>', { desc = 'Move buffer left' })
-map('n', '<leader>b>', '<cmd>BufferMoveNext<cr>', { desc = 'Move buffer right' })
--- bbye semantics: closing keeps the window layout intact.
-map('n', '<leader>bd', '<cmd>BufferClose<cr>', { desc = 'Delete buffer' })
-map('n', '<leader>bo', '<cmd>BufferCloseAllButCurrentOrPinned<cr>', { desc = 'Delete other buffers' })
--- Pick by letter (stable per buffer); pin keeps it at the left.
-map('n', '<leader>bp', '<cmd>BufferPick<cr>', { desc = 'Pick buffer' })
-map('n', '<leader>bP', '<cmd>BufferPin<cr>', { desc = 'Pin/unpin buffer' })
-EOF
-write_file ~/.config/nvim/lua/plugins/git.lua <<'EOF'
--- plugins/git.lua - gitsigns. No diff-view plugin: lazygit (<leader>gg),
--- gitsigns.diff / diffthis and :DiffTool cover branch review.
+-- Gitsigns -------------------------------------------------------------------
+-- No diff-view plugin: lazygit (<leader>gg), gitsigns.diff / diffthis and
+-- :DiffTool cover branch review.
 
 require('gitsigns').setup({
   signs = {
@@ -764,7 +702,7 @@ require('gitsigns').setup({
       else gs.nav_hunk('prev') end
     end, 'Previous hunk')
 
-    -- Granular staging (why gitsigns over mini.diff).
+    -- Hunk staging.
     map('n', '<leader>hs', gs.stage_hunk, 'Stage hunk')
     map('n', '<leader>hr', gs.reset_hunk, 'Reset hunk')
     map('v', '<leader>hs', function() gs.stage_hunk({ vim.fn.line('.'), vim.fn.line('v') }) end, 'Stage selected hunk')
@@ -788,13 +726,12 @@ require('gitsigns').setup({
     map({ 'o', 'x' }, 'ih', gs.select_hunk, 'Select hunk')
   end,
 })
-EOF
-write_file ~/.config/nvim/lua/plugins/lsp.lua <<'EOF'
--- plugins/lsp.lua - mason, servers, conform. Completion is native 0.12;
--- nvim-lspconfig is just server definitions consumed by vim.lsp.enable().
+
+-- LSP: mason, servers, conform ----------------------------------------------
+-- Completion is native 0.12; nvim-lspconfig is just server definitions
+-- consumed by vim.lsp.enable().
 
 local servers = {
-  'lua_ls',
   'basedpyright',
   'ruff',
   'vtsls',
@@ -810,10 +747,9 @@ local servers = {
 -- Server / tool installer ---------------------------------------------------
 require('mason').setup({ ui = { border = 'rounded' } })
 require('mason-tool-installer').setup({
-  -- Reproducible: this list plus the commit pins in config/plugins.lua.
+  -- Reproducible: this list plus the commit pins in init.lua.
   ensure_installed = {
     -- language servers
-    'lua-language-server',
     'basedpyright',
     'ruff',
     'vtsls',
@@ -827,7 +763,6 @@ require('mason-tool-installer').setup({
     -- mason ships it as a PyPI wheel. Both honour the project's .clang-format.
     'clangd',
     -- formatters
-    'stylua',
     'prettierd',
     'shfmt',
     'sql-formatter',
@@ -842,18 +777,6 @@ vim.lsp.config('*', {
 })
 
 -- Per-server overrides; everything else uses lspconfig's defaults.
-vim.lsp.config('lua_ls', {
-  settings = {
-    Lua = {
-      runtime = { version = 'LuaJIT' },
-      workspace = { checkThirdParty = false },
-      diagnostics = { globals = { 'vim', 'MiniIcons' } },
-      telemetry = { enable = false },
-      hint = { enable = true },
-    },
-  },
-})
-
 vim.lsp.config('basedpyright', {
   settings = {
     basedpyright = {
@@ -876,9 +799,9 @@ vim.lsp.config('yamlls', {
 
 vim.lsp.enable(servers)
 
--- Two 0.12 natives replacing plugins: document_color (colour swatches,
--- nvim-colorizer) and linked_editing_range (paired HTML tag rename). The
--- first self-enables on require; the second needs an explicit enable().
+-- 0.12 natives: document_color (colour swatches) and linked_editing_range
+-- (paired HTML tag rename). The first self-enables on require; the second
+-- needs an explicit enable().
 pcall(require, 'vim.lsp.document_color')
 local ok_ler, ler = pcall(require, 'vim.lsp.linked_editing_range')
 if ok_ler then pcall(ler.enable, true) end
@@ -917,14 +840,12 @@ vim.api.nvim_create_autocmd('LspAttach', {
 })
 
 -- Formatting ----------------------------------------------------------------
-local map = vim.keymap.set
 map({ 'n', 'v' }, '<leader>f', function()
   require('conform').format({ async = true, lsp_format = 'fallback' })
 end, { desc = 'Format buffer/selection' })
 
 require('conform').setup({
   formatters_by_ft = {
-    lua = { 'stylua' },
     python = { 'ruff_fix', 'ruff_format' },
     javascript = { 'prettierd' },
     javascriptreact = { 'prettierd' },
@@ -965,6 +886,74 @@ vim.api.nvim_create_user_command('FormatToggle', function()
   vim.g.disable_autoformat = not vim.g.disable_autoformat
   vim.notify('Autoformat ' .. (vim.g.disable_autoformat and 'disabled' or 'enabled'))
 end, { desc = 'Toggle format on save' })
+
+-- Tabline: bufferline --------------------------------------------------------
+-- Shows file icons, the unsaved ● marker and LSP error/warning counts.
+-- Gitsigns status is not part of the tabline; the statusline shows the branch
+-- and <leader>gs shows git status.
+
+require('bufferline').setup({
+  options = {
+    mode = 'buffers',
+    indicator = { icon = '▎', style = 'icon' },
+    separator_style = 'thin',
+    buffer_close_icon = '×',
+    close_icon = '×',
+    modified_icon = '●',
+    show_buffer_icons = true,
+    show_buffer_close_icons = true,
+    -- Errors and warnings only; INFO/HINT in every tab is noise.
+    diagnostics = 'nvim_lsp',
+    diagnostics_indicator = function(_, _, diagnostics)
+      local parts = {}
+      if (diagnostics.error or 0) > 0 then
+        parts[#parts + 1] = 'E' .. diagnostics.error
+      end
+      if (diagnostics.warning or 0) > 0 then
+        parts[#parts + 1] = 'W' .. diagnostics.warning
+      end
+      return table.concat(parts, ' ')
+    end,
+    -- nvim-tree opens at startup (above); the tabline steps around it.
+    offsets = {
+      {
+        filetype = 'NvimTree',
+        text = 'Files',
+        text_align = 'center',
+        separator = true,
+        highlight = 'Directory',
+      },
+    },
+    persist_buffer_sort = false,
+    -- Non-forcing close: modified buffers are left alone.
+    close_command = 'bdelete %d',
+    right_mouse_command = 'bdelete %d',
+  },
+})
+
+-- Movement follows the visual tab order, pinned buffers included.
+map('n', '[b', '<cmd>BufferLineCyclePrev<cr>', { desc = 'Previous buffer' })
+map('n', ']b', '<cmd>BufferLineCycleNext<cr>', { desc = 'Next buffer' })
+map('n', '<leader>b<', '<cmd>BufferLineMovePrev<cr>', { desc = 'Move buffer left' })
+map('n', '<leader>b>', '<cmd>BufferLineMoveNext<cr>', { desc = 'Move buffer right' })
+-- bdelete keeps the window layout intact.
+map('n', '<leader>bd', '<cmd>bdelete<cr>', { desc = 'Delete buffer' })
+-- Close every buffer except the current one and pinned buffers. Non-forcing:
+-- modified buffers are skipped.
+local function close_others_keep_pinned()
+  local groups = require('bufferline.groups')
+  local is_pinned = groups._is_pinned or function() return false end
+  local current = vim.api.nvim_get_current_buf()
+  for _, el in ipairs(require('bufferline').get_elements().elements) do
+    if el.id ~= current and not is_pinned(el) then
+      pcall(vim.api.nvim_buf_delete, el.id, { force = false })
+    end
+  end
+end
+map('n', '<leader>bo', close_others_keep_pinned, { desc = 'Delete other buffers' })
+-- Pick by letter; pin keeps it at the left.
+map('n', '<leader>bp', '<cmd>BufferLinePick<cr>', { desc = 'Pick buffer' })
+map('n', '<leader>bP', '<cmd>BufferLineTogglePin<cr>', { desc = 'Pin/unpin buffer' })
 EOF
 
 # --- jsonc treesitter queries (adapted from nvim-treesitter, Apache-2.0) ----
@@ -974,10 +963,6 @@ write_file ~/.config/nvim/queries/jsonc/highlights.scm <<'EOF'
 
 (comment) @comment @spell
 EOF
-write_file ~/.config/nvim/queries/jsonc/injections.scm <<'EOF'
-((comment) @injection.content
-  (#set! injection.language "comment"))
-EOF
 write_file ~/.config/nvim/queries/jsonc/indents.scm <<'EOF'
 ; inherits: json
 
@@ -986,13 +971,6 @@ EOF
 write_file ~/.config/nvim/queries/jsonc/folds.scm <<'EOF'
 ; inherits: json
 EOF
-write_file ~/.config/nvim/queries/jsonc/locals.scm <<'EOF'
-; inherits: json
-EOF
-
-# --- migration cleanup: lazy.nvim is gone (vim.pack replaced it) -----------
-rm -f "$HOME/.config/nvim/lazy-lock.json" "$HOME/.config/nvim/lua/config/lazy.lua"
-rm -rf "$HOME/.local/share/nvim/lazy"
 
 # First launch installs the plugins at their pinned revisions (vim.pack);
 # run in nvim:

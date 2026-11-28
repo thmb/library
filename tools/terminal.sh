@@ -8,19 +8,40 @@
 # (GNOME/Wayland).
 set -euo pipefail
 
-# --- packages: one per line -------------------------------------------------
-sudo apt-get update
-sudo apt-get install -y alacritty   # terminal emulator
-sudo apt-get install -y bat         # cat with syntax highlighting (shim: bat -> batcat)
-sudo apt-get install -y direnv      # per-directory environment
-sudo apt-get install -y eza         # modern ls
-sudo apt-get install -y fd-find     # fast find (shim: fd -> fdfind)
-sudo apt-get install -y fzf         # fuzzy finder (C-t files, C-r history, M-c cd)
-sudo apt-get install -y git-delta   # git diff pager
-sudo apt-get install -y lazygit     # git TUI
-sudo apt-get install -y ripgrep     # fast grep
-sudo apt-get install -y starship    # prompt
-sudo apt-get install -y zoxide      # smart cd (z, zi)
+log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+
+# Install only the apt packages that are missing (one sudo round when needed).
+apt_install() {
+  local missing=() pkg
+  for pkg in "$@"; do
+    dpkg -s "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
+  done
+  [ ${#missing[@]} -eq 0 ] && return 0
+  log "apt: installing ${missing[*]}"
+  sudo apt-get update
+  sudo apt-get install -y "${missing[@]}"
+}
+
+# Replace the file at $path with content from a quoted heredoc.
+write_file() {
+  mkdir -p "$(dirname "$1")"
+  cat >"$1"
+}
+
+# --- packages ---------------------------------------------------------------
+# alacritty    terminal emulator
+# bat          cat with syntax highlighting (Debian: batcat; shim below)
+# direnv       per-directory environment
+# eza          modern ls
+# fd-find      fast find (Debian: fdfind; shim below)
+# fzf          fuzzy finder (C-t files, C-r history, M-c cd)
+# git-delta    git diff pager
+# lazygit      git TUI
+# ripgrep      fast grep
+# starship     prompt
+# zoxide       smart cd (z, zi)
+apt_install alacritty bat direnv eza fd-find fzf git-delta lazygit \
+  ripgrep starship zoxide
 
 # --- font: MesloLGS Nerd Font Mono (one cell per glyph) ---------------------
 tmp=$(mktemp -d)
@@ -38,8 +59,7 @@ ln -sf /usr/bin/batcat ~/.local/bin/bat
 ln -sf /usr/bin/fdfind ~/.local/bin/fd
 
 # --- configuration: rewritten every run -------------------------------------
-mkdir -p ~/.config/alacritty
-cat > ~/.config/alacritty/alacritty.toml <<'EOF'
+write_file ~/.config/alacritty/alacritty.toml <<'EOF'
 # ~/.config/alacritty/alacritty.toml
 
 [window]
@@ -81,7 +101,7 @@ cat >> ~/.bashrc <<'EOF'
 [ -r ~/.bashrc.personal ] && . ~/.bashrc.personal
 EOF
 
-cat > ~/.bashrc.custom <<'EOF'
+write_file ~/.bashrc.custom <<'EOF'
 # ~/.bashrc.custom - shell config, rewritten by tools/terminal.sh.
 
 # --- env ---------------------------------------------------------------------
@@ -155,7 +175,7 @@ command -v direnv >/dev/null 2>&1 && eval "$(direnv hook bash)"
 command -v starship >/dev/null 2>&1 && eval "$(starship init bash)"
 EOF
 
-cat > ~/.config/starship.toml <<'EOF'
+write_file ~/.config/starship.toml <<'EOF'
 # ~/.config/starship.toml - minimal single-line prompt.
 
 add_newline = false
@@ -174,4 +194,4 @@ sudo update-alternatives --set x-terminal-emulator /usr/bin/alacritty
 gsettings set org.gnome.desktop.default-applications.terminal exec /usr/bin/alacritty
 gsettings set org.gnome.desktop.default-applications.terminal exec-arg '-e'
 
-echo "terminal.sh: done (Alacritty reloads live; F11 toggles fullscreen)"
+log "terminal.sh: done (Alacritty reloads live; F11 toggles fullscreen)"

@@ -75,8 +75,7 @@ write_file ~/.config/opencode/opencode.jsonc <<'EOF'
       "alembic upgrade *": "ask",
       "alembic downgrade *": "ask"
     }
-  },
-  "plugin": ["opencode-terminal-bell-notifier@latest"]
+  }
 }
 EOF
 

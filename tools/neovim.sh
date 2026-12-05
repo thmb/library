@@ -214,11 +214,6 @@ o.diffopt = "internal,filler,closeoff,vertical,indent-heuristic,inline:word,line
 -- explicitly trusted with :trust, so this is safe across /opt/github/*.
 o.exrc = true
 
--- Clipboard: "+ yanks reach the desktop over OSC 52 (works through tmux and
--- over SSH). "+ paste reads the desktop clipboard with wl-paste/xclip,
--- because OSC 52 reads do not round-trip through tmux: the read query never
--- reaches the terminal and the built-in osc52 paste hangs. `clipboard` stays
--- unset on purpose: explicit beats surprising.
 local function desktop_paste(sel)
   local cmds = sel == "*" and {
     { "wl-paste", "--primary", "-n" },
@@ -252,6 +247,8 @@ vim.g.clipboard = {
     ["*"] = desktop_paste("*"),
   },
 }
+
+vim.opt.clipboard = "unnamedplus"
 
 o.mouse = "a"
 

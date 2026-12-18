@@ -135,7 +135,7 @@ local o = vim.o
 
 -- UI
 o.number = true
-o.relativenumber = true -- makes 12j / d5k practical
+o.relativenumber = false -- absolute line numbers, like VSCode
 o.signcolumn = "yes" -- stop the text shifting when signs appear
 o.cursorline = true
 o.termguicolors = true
@@ -641,8 +641,9 @@ vim.api.nvim_create_autocmd('FileType', {
 -- Git status lives in <leader>gs (fzf-lua), not the tree.
 require('nvim-tree').setup({
   update_focused_file = { enable = true },
-  filters = { git_ignored = false },
-  view = { width = 35 },
+  -- Hide dotfiles by default; press H in the tree to toggle them.
+  filters = { dotfiles = true, git_ignored = false },
+  view = { width = 25 },
 })
 
 -- Open the explorer at startup when no file was given.
